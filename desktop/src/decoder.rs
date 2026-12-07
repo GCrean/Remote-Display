@@ -12,11 +12,14 @@ pub struct Decoded {
 
 pub struct H264 {
     dec: Decoder,
+    /// Last decoded picture, unrotated, so a view-rotation change can be shown right away even
+    /// when the device screen is static and no new frame arrives.
+    last: Option<(Vec<u8>, usize, usize)>,
 }
 
 impl H264 {
     pub fn new() -> Result<Self, String> {
-        Ok(Self { dec: Decoder::new().map_err(|e| e.to_string())? })
+        Ok(Self { dec: Decoder::new().map_err(|e| e.to_string())?, last: None })
     }
 
     /// Feed one access unit (or SPS/PPS). Returns a picture when one is ready.
@@ -25,7 +28,15 @@ impl H264 {
         let (w, h) = yuv.dimensions();
         let strides = yuv.strides();
         let bgra = yuv_to_bgra(yuv.y(), yuv.u(), yuv.v(), strides, w, h);
-        Some(rotate_bgra(bgra, w, h, view_rotation))
+        let out = rotate_bgra(bgra.clone(), w, h, view_rotation);
+        self.last = Some((bgra, w, h));
+        Some(out)
+    }
+
+    /// The last picture again, rotated by the (changed) view rotation.
+    pub fn redisplay(&self, view_rotation: u8) -> Option<Decoded> {
+        let (bgra, w, h) = self.last.as_ref()?;
+        Some(rotate_bgra(bgra.clone(), *w, *h, view_rotation))
     }
 }
 

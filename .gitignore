@@ -6,3 +6,5 @@ android/local.properties
 .idea/
 *.iml
 .cxx/
+/.claude
+/webpage

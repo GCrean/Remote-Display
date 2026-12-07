@@ -61,6 +61,11 @@ pub struct Settings {
     /// the folder you last saved into.
     pub recordings_dir: PathBuf,
     pub screenshots_dir: PathBuf,
+    /// Longer side of the floating preview window in logical pixels (0 = default). Logical, so it
+    /// is independent of the display scale factor.
+    pub float_long: f32,
+    /// Whether the preview was floating when the app last ran; restored on launch.
+    pub float_open: bool,
 }
 
 impl Settings {
@@ -81,11 +86,15 @@ impl Settings {
 
     pub fn load() -> Self {
         let d = Self::default_dir();
-        let mut s = Settings { recordings_dir: d.clone(), screenshots_dir: d };
+        let mut s = Settings { recordings_dir: d.clone(), screenshots_dir: d, float_long: 0.0, float_open: false };
         if let Ok(text) = std::fs::read_to_string(Self::file()) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(p) = v["recordings_dir"].as_str().filter(|p| !p.is_empty()) {
                     s.recordings_dir = p.into();
+                }
+                s.float_open = v["float_open"].as_bool().unwrap_or(false);
+                if let Some(l) = v["float_long"].as_f64().filter(|l| l.is_finite() && (160.0..=8000.0).contains(l)) {
+                    s.float_long = l as f32;
                 }
                 if let Some(p) = v["screenshots_dir"].as_str().filter(|p| !p.is_empty()) {
                     s.screenshots_dir = p.into();
@@ -103,6 +112,8 @@ impl Settings {
         let v = serde_json::json!({
             "recordings_dir": self.recordings_dir.to_string_lossy(),
             "screenshots_dir": self.screenshots_dir.to_string_lossy(),
+            "float_long": self.float_long,
+            "float_open": self.float_open,
         });
         let _ = std::fs::write(f, serde_json::to_string_pretty(&v).unwrap_or_default());
     }
@@ -692,18 +703,28 @@ fn decode_loop(rx: Receiver<DecJob>, shared: Arc<Shared>) {
     let seq = AtomicU64::new(0);
     let mut window_start = Instant::now();
     let mut frames = 0u32;
-    while let Ok(job) = rx.recv() {
+    let mut shown_rot = shared.view_rotation.load(Ordering::Relaxed);
+    loop {
+        let job = match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(j) => Some(j),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         let rot = shared.view_rotation.load(Ordering::Relaxed);
         let out = match job {
-            DecJob::Config(c) => {
+            Some(DecJob::Config(c)) => {
                 // Resolution may have changed: start from a clean decoder.
                 if let Ok(d) = H264::new() {
                     dec = d;
                 }
                 dec.decode(&c, rot)
             }
-            DecJob::Frame(d) => dec.decode(&d, rot),
+            Some(DecJob::Frame(d)) => dec.decode(&d, rot),
+            // Idle: if the view rotation changed, re-show the last picture rotated.
+            None if rot != shown_rot => dec.redisplay(rot),
+            None => None,
         };
+        shown_rot = rot;
         if let Some(p) = out {
             let size = (p.width, p.height);
             *shared.frame.lock().unwrap() = Some(VideoFrame { width: p.width, height: p.height, bgra: p.bgra });

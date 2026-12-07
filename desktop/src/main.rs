@@ -18,9 +18,12 @@ use session::{Cmd, Controller, Phase, SaveKind};
 use std::path::Path;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Width of the main window while the preview is floating (sidebar 300 + stage margins).
+const SHRUNK_W: f32 = 300.;
 
 // ---- palette (dark, slate + indigo) -----------------------------------------------------------
 const BG: u32 = 0x0b0d12;
@@ -38,6 +41,10 @@ const AMBER: u32 = 0xf59e0b;
 const RED: u32 = 0xef4444;
 const WHITE: u32 = 0xffffff;
 
+/// Set once the main window has closed, so tearing down the float window is not mistaken for the
+/// user docking it.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
 struct RemoteDisplay {
     ctl: Controller,
     focus: FocusHandle,
@@ -46,6 +53,10 @@ struct RemoteDisplay {
     dragging: bool,
     orientation: OrientationMode,
     saving: bool,
+    /// The detached preview window, when the user has floated the picture out of the main window.
+    float: Option<AnyWindowHandle>,
+    /// Whether the main window is currently shrunk for a floating preview, and the size to restore.
+    shrunk: Option<Size<Pixels>>,
 }
 
 impl RemoteDisplay {
@@ -60,6 +71,14 @@ impl RemoteDisplay {
                     cx.notify();
                 }
                 this.process_saves(cx);
+                // The floating window was closed with its own X button.
+                if this.float.is_some_and(|h| !cx.windows().contains(&h)) {
+                    this.float = None;
+                    if !QUITTING.load(Ordering::Relaxed) {
+                        this.ctl.shared.update_settings(|s| s.float_open = false);
+                    }
+                    cx.notify();
+                }
             });
             if alive.is_err() {
                 break;
@@ -74,6 +93,8 @@ impl RemoteDisplay {
             dragging: false,
             orientation: OrientationMode::Auto,
             saving: false,
+            float: None,
+            shrunk: None,
         }
     }
 
@@ -91,21 +112,23 @@ impl RemoteDisplay {
     }
 
     fn view_rect(&self) -> Rect {
-        let b = self.video_bounds.get();
+        Self::rect_of(self.video_bounds.get())
+    }
+
+    fn rect_of(b: Bounds<Pixels>) -> Rect {
         Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) }
     }
 
-    fn map(&self, pos: Point<Pixels>, clamp: bool) -> Option<(u32, u32, u32, u32)> {
+    fn map(&self, r: Rect, pos: Point<Pixels>, clamp: bool) -> Option<(u32, u32, u32, u32)> {
         let (fw, fh) = self.raw_frame_size()?;
         let (px, py) = (f32::from(pos.x), f32::from(pos.y));
-        let r = self.view_rect();
         let rot = self.rotation();
         let (x, y) = if clamp { view_to_frame_clamped(r, px, py, fw, fh, rot) } else { view_to_frame(r, px, py, fw, fh, rot)? };
         Some((x, y, fw, fh))
     }
 
-    fn touch(&self, action: TouchAction, pos: Point<Pixels>, clamp: bool) -> bool {
-        match self.map(pos, clamp) {
+    fn touch(&self, r: Rect, action: TouchAction, pos: Point<Pixels>, clamp: bool) -> bool {
+        match self.map(r, pos, clamp) {
             Some((x, y, fw, fh)) => {
                 self.ctl.shared.send_input(HostMsg::Touch { action, pointer: 0, x, y, frame_w: fw, frame_h: fh });
                 true
@@ -201,6 +224,51 @@ impl RemoteDisplay {
         .detach();
     }
 
+    fn toggle_float(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.float.take() {
+            let _ = h.update(cx, |_, window, _| window.remove_window());
+            self.ctl.shared.update_settings(|s| s.float_open = false);
+            cx.notify();
+            return;
+        }
+        let (dw, dh) = self.image.as_ref().map(|i| {
+            let s = i.size(0);
+            (s.width.0 as f32, s.height.0 as f32)
+        }).unwrap_or((9., 16.));
+        let saved = self.ctl.shared.settings().float_long;
+        let (w, h) = float_size(dw / dh, if saved >= FLOAT_MIN { saved } else { 640. });
+        let app = cx.entity();
+        // Open the window outside this view's update: the new window draws immediately and its
+        // view reads this one, which would panic while it is still being updated.
+        cx.defer(move |cx| {
+            let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+            let view = app.clone();
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(160.), px(160.))),
+                    titlebar: Some(TitlebarOptions { title: Some("Remote Display".into()), ..Default::default() }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let v = cx.new(|cx| FloatPreview::new(view, cx));
+                    window.focus(&v.read(cx).focus);
+                    v
+                },
+            );
+            app.update(cx, |this, cx| {
+                match opened {
+                    Ok(h) => {
+                        this.float = Some(h.into());
+                        this.ctl.shared.update_settings(|s| s.float_open = true);
+                    }
+                    Err(e) => this.ctl.shared.update(|s| s.note = format!("Could not open preview window: {e}")),
+                }
+                cx.notify();
+            });
+        });
+    }
+
     fn refresh_image(&mut self, window: &mut Window) {
         let Some(f) = self.ctl.shared.frame.lock().unwrap().take() else { return };
         let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) else { return };
@@ -278,9 +346,253 @@ fn row_button(id: impl Into<ElementId>, path: &'static str, label: impl Into<Sha
     b.child(icon(path, 16., if enabled { tint } else { MUTED })).child(label.into())
 }
 
+/// "No device connected" / connecting / error card shown where the picture would be.
+fn placeholder(st: &session::State) -> Div {
+    let busy = matches!(st.phase, Phase::Preparing(_) | Phase::WaitingForDevice);
+    div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .size(px(84.))
+                    .rounded_full()
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("icons/phone.svg", 38., if busy { AMBER } else { FAINT })),
+            )
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(if busy {
+                "Connecting…"
+            } else if matches!(st.phase, Phase::Error(_)) {
+                "Couldn't connect"
+            } else {
+                "No device connected"
+            }))
+            .child(
+                div()
+                    .max_w(px(360.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(match &st.phase {
+                        Phase::WaitingForDevice => "Accept the screen-capture prompt on your phone.".to_string(),
+                        Phase::Error(e) => e.clone(),
+                        Phase::Preparing(_) => "Installing and starting the companion app.".to_string(),
+                        _ => "Plug in your phone with USB debugging on, choose it on the left and press Connect.".to_string(),
+                    }),
+            )
+}
+
+/// Window size with the given aspect (w/h) whose longer side is `long`.
+fn float_size(aspect: f32, long: f32) -> (f32, f32) {
+    if aspect >= 1.0 { (long, long / aspect) } else { (long * aspect, long) }
+}
+
+/// Canvas that draws the frame fitted and rounded in its bounds, and records those bounds for
+/// pointer mapping.
+fn video_canvas(image: Option<Arc<RenderImage>>, bounds_cell: Rc<Cell<Bounds<Pixels>>>) -> Canvas<Bounds<Pixels>> {
+    let frame_dims = image.as_ref().map(|i| {
+        let s = i.size(0);
+        (s.width.0 as f32, s.height.0 as f32)
+    });
+    canvas(
+        move |bounds, _, _| {
+            bounds_cell.set(bounds);
+            bounds
+        },
+        move |_, bounds, window, _| {
+            if let (Some(img), Some((w, h))) = (image, frame_dims) {
+                let r = fit(Rect { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y), w: f32::from(bounds.size.width), h: f32::from(bounds.size.height) }, w, h);
+                let b = Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
+                let radius = px(18.);
+                // Frame: backing + hairline border, then the picture clipped to rounded corners.
+                window.paint_quad(quad(b.dilate(px(1.)), radius + px(1.), rgb(0x000000), px(1.), rgba(0xffffff22), BorderStyle::Solid));
+                let _ = window.paint_image(b, Corners::all(radius), img, 0, false);
+            }
+        },
+    )
+}
+
+/// The detached preview window. It shows the main view's current picture (so device rotation and
+/// the view rotation both apply), forwards input through the main view's mapping, and resizes
+/// itself whenever the displayed aspect ratio changes.
+struct FloatPreview {
+    app: Entity<RemoteDisplay>,
+    focus: FocusHandle,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    dragging: bool,
+    aspect: Option<f32>,
+    /// Last settled window size, used to tell which edge the user dragged.
+    last: Option<(f32, f32)>,
+    /// Size we asked for and are waiting to see applied (with a retry budget).
+    settling: Option<((f32, f32), u8)>,
+    shared: Arc<session::Shared>,
+    saved_long: f32,
+    saved_at: std::time::Instant,
+}
+
+const FLOAT_MIN: f32 = 160.;
+
+impl FloatPreview {
+    fn new(app: Entity<RemoteDisplay>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&app, |_, _, cx| cx.notify()).detach();
+        let shared = app.read(cx).ctl.shared.clone();
+        let saved_long = shared.settings().float_long;
+        Self {
+            app,
+            focus: cx.focus_handle(),
+            bounds: Rc::new(Cell::new(Bounds::default())),
+            dragging: false,
+            aspect: None,
+            last: None,
+            settling: None,
+            shared,
+            saved_long,
+            saved_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Remember the window size (throttled while dragging; `force` on close).
+    fn persist(&mut self, long: f32, force: bool) {
+        if (long - self.saved_long).abs() < 1.0 || (!force && self.saved_at.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        self.saved_long = long;
+        self.saved_at = std::time::Instant::now();
+        self.shared.update_settings(|s| s.float_long = long);
+    }
+
+    fn rect(&self) -> Rect {
+        RemoteDisplay::rect_of(self.bounds.get())
+    }
+
+    fn touch(&mut self, action: TouchAction, pos: Point<Pixels>, clamp: bool, cx: &App) -> bool {
+        let r = self.rect();
+        self.app.read(cx).touch(r, action, pos, clamp)
+    }
+}
+
+impl Drop for FloatPreview {
+    fn drop(&mut self) {
+        if let Some((w, h)) = self.last {
+            self.persist(w.max(h), true);
+        }
+    }
+}
+
+impl Render for FloatPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let image = self.app.read(cx).image.clone();
+        // Keep the window the same shape as the picture, which changes with device rotation and
+        // the view rotation, and also when the user drags an edge. Sizes are logical pixels, so
+        // the display scale factor is already accounted for.
+        if let Some(i) = &image {
+            let s = i.size(0);
+            let aspect = s.width.0 as f32 / s.height.0.max(1) as f32;
+            let cur = window.viewport_size();
+            let (cw, ch) = (f32::from(cur.width), f32::from(cur.height));
+            let apply = |window: &mut Window, cx: &mut Context<Self>, (w, h): (f32, f32)| {
+                window.defer(cx, move |window, _| window.resize(size(px(w), px(h))));
+            };
+            if let Some((t, tries)) = self.settling {
+                if (cw - t.0).abs() < 1.5 && (ch - t.1).abs() < 1.5 || tries == 0 {
+                    self.settling = None;
+                    self.last = Some((cw, ch));
+                } else {
+                    self.settling = Some((t, tries - 1));
+                }
+            } else if self.aspect.map_or(true, |a| (a - aspect).abs() > 0.01) {
+                // Picture changed shape: keep the longer side.
+                self.aspect = Some(aspect);
+                let t = float_size(aspect, cw.max(ch));
+                self.settling = Some((t, 5));
+                apply(window, cx, t);
+            } else if (cw / ch.max(1.) - aspect).abs() > aspect * 0.01 {
+                // User resized: follow the edge that moved most, keeping the aspect ratio.
+                let (lw, lh) = self.last.unwrap_or((cw, ch));
+                let t = if (cw - lw).abs() / lw.max(1.) >= (ch - lh).abs() / lh.max(1.) { (cw, cw / aspect) } else { (ch * aspect, ch) };
+                if t.0 >= FLOAT_MIN && t.1 >= FLOAT_MIN {
+                    self.settling = Some((t, 5));
+                    apply(window, cx, t);
+                }
+            } else {
+                self.last = Some((cw, ch));
+                self.persist(cw.max(ch), false);
+            }
+        }
+        div()
+            .id("float-video")
+            .size_full()
+            .bg(rgb(BG))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.app.update(cx, |a, cx| a.on_key(ev, cx))))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus);
+                    this.dragging = this.touch(TouchAction::Down, ev.position, false, cx);
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| this.app.read(cx).ctl.shared.send_input(HostMsg::Nav(NavAction::Back))))
+            .on_mouse_down(MouseButton::Middle, cx.listener(|this, _: &MouseDownEvent, _, cx| this.app.read(cx).ctl.shared.send_input(HostMsg::Nav(NavAction::Home))))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.dragging && ev.pressed_button == Some(MouseButton::Left) {
+                    this.touch(TouchAction::Move, ev.position, true, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    if std::mem::take(&mut this.dragging) {
+                        this.touch(TouchAction::Up, ev.position, true, cx);
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    if std::mem::take(&mut this.dragging) {
+                        this.touch(TouchAction::Up, ev.position, true, cx);
+                    }
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                let r = this.rect();
+                let app = this.app.read(cx);
+                if let Some((x, y, fw, fh)) = app.map(r, ev.position, false) {
+                    let d = ev.delta.pixel_delta(px(24.));
+                    app.ctl.shared.send_input(HostMsg::Scroll { x, y, frame_w: fw, frame_h: fh, dx: f32::from(d.x) as i32, dy: f32::from(d.y) as i32 });
+                }
+            }))
+            .relative()
+            .child(video_canvas(image.clone(), self.bounds.clone()).size_full())
+            .when(image.is_none(), |d| d.child(placeholder(&self.app.read(cx).ctl.shared.snapshot())))
+    }
+}
+
 impl Render for RemoteDisplay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_image(window);
+        // Floating the preview shrinks the main window to the control panel; docking restores it.
+        let floating_now = self.float.is_some();
+        if floating_now && self.shrunk.is_none() {
+            let cur = window.viewport_size();
+            self.shrunk = Some(cur);
+            let target = size(px(SHRUNK_W), cur.height);
+            window.defer(cx, move |window, _| window.resize(target));
+        } else if !floating_now {
+            if let Some(prev) = self.shrunk.take() {
+                window.defer(cx, move |window, _| window.resize(prev));
+            }
+        }
         let st = self.ctl.shared.snapshot();
         let streaming = st.phase == Phase::Streaming;
         // Only a live session may show a picture: after a disconnect, an unplugged device or an
@@ -518,6 +830,11 @@ impl Render for RemoteDisplay {
                     .child(orient)
                     .child(div().h(px(8.)))
                     .child(
+                        row_button("o-float", "icons/phone.svg", if self.float.is_some() { "Dock preview" } else { "Float preview" }, Some(ACCENT).filter(|_| self.float.is_some()), true)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_float(cx))),
+                    )
+                    .child(div().h(px(8.)))
+                    .child(
                         row_button("o-view", "icons/rotate.svg", format!("Rotate view · {rot_deg}°"), None, true).on_click(cx.listener(|this, _, _, cx| {
                             let s = &this.ctl.shared;
                             s.view_rotation.store((s.view_rotation.load(Ordering::Relaxed) + 1) % 4, Ordering::Relaxed);
@@ -612,76 +929,22 @@ impl Render for RemoteDisplay {
             .child(footer);
 
         // -- video stage -------------------------------------------------------------------------
-        let image = self.image.clone();
-        let has_image = image.is_some();
-        let bounds_cell = self.video_bounds.clone();
-        let frame_dims = image.as_ref().map(|i| {
-            let s = i.size(0);
-            (s.width.0 as f32, s.height.0 as f32)
-        });
-        let video = canvas(
-            move |bounds, _, _| {
-                bounds_cell.set(bounds);
-                bounds
-            },
-            move |_, bounds, window, _| {
-                if let (Some(img), Some((w, h))) = (image, frame_dims) {
-                    let r = fit(
-                        Rect { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y), w: f32::from(bounds.size.width), h: f32::from(bounds.size.height) },
-                        w,
-                        h,
-                    );
-                    let b = Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
-                    let radius = px(18.);
-                    // Frame: backing + hairline border, then the picture clipped to rounded corners.
-                    window.paint_quad(quad(b.dilate(px(1.)), radius + px(1.), rgb(0x000000), px(1.), rgba(0xffffff22), BorderStyle::Solid));
-                    let _ = window.paint_image(b, Corners::all(radius), img, 0, false);
-                }
-            },
-        )
-        .size_full();
+        let floating = self.float.is_some();
+        let has_image = self.image.is_some();
+        let video = video_canvas(if floating { None } else { self.image.clone() }, self.video_bounds.clone()).size_full();
 
-        let placeholder = div()
+        let placeholder = placeholder(&st);
+        let float_note = div()
             .absolute()
             .inset_0()
             .flex()
-            .flex_col()
             .items_center()
             .justify_center()
-            .gap_3()
-            .child(
-                div()
-                    .size(px(84.))
-                    .rounded_full()
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("icons/phone.svg", 38., if busy { AMBER } else { FAINT })),
-            )
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(if busy {
-                "Connecting…"
-            } else if matches!(st.phase, Phase::Error(_)) {
-                "Couldn't connect"
-            } else {
-                "No device connected"
-            }))
-            .child(
-                div()
-                    .max_w(px(360.))
-                    .text_center()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(match &st.phase {
-                        Phase::WaitingForDevice => "Accept the screen-capture prompt on your phone.".to_string(),
-                        Phase::Error(e) => e.clone(),
-                        Phase::Preparing(_) => "Installing and starting the companion app.".to_string(),
-                        _ => "Plug in your phone with USB debugging on, choose it on the left and press Connect.".to_string(),
-                    }),
-            );
-
+            .text_sm()
+            .text_color(rgb(MUTED))
+            .px_2()
+            .text_center()
+            .child("Preview is in a separate window");
         let stage = div()
             .id("video")
             .flex_1()
@@ -692,21 +955,21 @@ impl Render for RemoteDisplay {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, _| {
                     window.focus(&this.focus);
-                    this.dragging = this.touch(TouchAction::Down, ev.position, false);
+                    this.dragging = this.touch(this.view_rect(), TouchAction::Down, ev.position, false);
                 }),
             )
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, _| this.ctl.shared.send_input(HostMsg::Nav(NavAction::Back))))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, _: &MouseDownEvent, _, _| this.ctl.shared.send_input(HostMsg::Nav(NavAction::Home))))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
                 if this.dragging && ev.pressed_button == Some(MouseButton::Left) {
-                    this.touch(TouchAction::Move, ev.position, true);
+                    this.touch(this.view_rect(), TouchAction::Move, ev.position, true);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, _| {
                     if std::mem::take(&mut this.dragging) {
-                        this.touch(TouchAction::Up, ev.position, true);
+                        this.touch(this.view_rect(), TouchAction::Up, ev.position, true);
                     }
                 }),
             )
@@ -714,21 +977,22 @@ impl Render for RemoteDisplay {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, _| {
                     if std::mem::take(&mut this.dragging) {
-                        this.touch(TouchAction::Up, ev.position, true);
+                        this.touch(this.view_rect(), TouchAction::Up, ev.position, true);
                     }
                 }),
             )
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, _| {
-                if let Some((x, y, fw, fh)) = this.map(ev.position, false) {
+                if let Some((x, y, fw, fh)) = this.map(this.view_rect(), ev.position, false) {
                     let d = ev.delta.pixel_delta(px(24.));
                     this.ctl.shared.send_input(HostMsg::Scroll { x, y, frame_w: fw, frame_h: fh, dx: f32::from(d.x) as i32, dy: f32::from(d.y) as i32 });
                 }
             }))
             .child(video)
-            .when(!has_image, |s| s.child(placeholder));
+            .when(floating, |s| s.child(float_note))
+            .when(!has_image && !floating, |s| s.child(placeholder));
 
         // -- Android navigation bar under the display
-        let nav = div()
+        let make_nav = |cx: &mut Context<Self>| div()
             .flex_none()
             .h(px(64.))
             .flex()
@@ -739,7 +1003,7 @@ impl Render for RemoteDisplay {
             .child(icon_button("nav-home", "icons/home.svg", streaming).on_click(cx.listener(|this, _, _, _| this.ctl.shared.send_input(HostMsg::Nav(NavAction::Home)))))
             .child(icon_button("nav-recents", "icons/recents.svg", streaming).on_click(cx.listener(|this, _, _, _| this.ctl.shared.send_input(HostMsg::Nav(NavAction::Recents)))));
 
-        let main = div().flex_1().min_w_0().h_full().flex().flex_col().px_6().pt_6().pb_2().child(stage).child(nav);
+        let main = div().flex_1().min_w_0().h_full().flex().flex_col().px_6().pt_6().pb_2().child(stage).child(make_nav(cx));
 
         div()
             .size_full()
@@ -748,8 +1012,9 @@ impl Render for RemoteDisplay {
             .text_color(rgb(TEXT))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
-            .child(sidebar)
-            .child(main)
+            // While the preview floats, the window is just the control panel plus the nav buttons.
+            .child(if floating { sidebar.child(make_nav(cx)) } else { sidebar })
+            .when(!floating, |d| d.child(main))
     }
 }
 
@@ -822,12 +1087,13 @@ fn main() {
     }
 
     let shutdown_ctl = ctl.clone();
+    let restore_float = ctl.shared.settings().float_open;
     Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1180.), px(920.)), cx);
-        cx.open_window(
+        let main_win = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(860.), px(560.))),
+                window_min_size: Some(size(px(SHRUNK_W), px(560.))),
                 titlebar: Some(TitlebarOptions { title: Some("Remote Display".into()), ..Default::default() }),
                 ..Default::default()
             },
@@ -838,8 +1104,15 @@ fn main() {
             },
         )
         .unwrap();
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
+        // Come back the way we were left: floating or docked.
+        if restore_float {
+            let _ = main_win.update(cx, |this, _, cx| this.toggle_float(cx));
+        }
+        // Closing the main window ends the app even if the floating preview is still open.
+        let main_win: AnyWindowHandle = main_win.into();
+        cx.on_window_closed(move |cx| {
+            if !cx.windows().contains(&main_win) {
+                QUITTING.store(true, Ordering::Relaxed);
                 cx.quit();
             }
         })

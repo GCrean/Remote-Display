@@ -85,6 +85,6 @@ cargo build --release -p rd-desktop
 cargo install cargo-packager --version 0.11.8 --locked      # once
 cargo packager --release --formats nsis -c Packager.toml     # Windows installer (dist/*.exe)
 cargo packager --release --formats app -c Packager.toml && \
-  packaging/make-dmg.sh "dist/Remote Display.app" dist/remote-display_0.2.0_aarch64.dmg   # macOS
+  packaging/make-dmg.sh "dist/Remote Display.app" dist/remote-display_0.3.0_aarch64.dmg   # macOS
 cargo packager --release --formats deb,appimage -c Packager.toml                          # Linux
 ```
