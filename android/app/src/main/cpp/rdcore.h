@@ -76,6 +76,9 @@ public:
     ~Client();
     void start();
     void enqueue(Msg&& m);
+    // Queue a keyframe replayed from the cache and keep dropping delta frames until a live
+    // keyframe arrives (they would reference pictures this host never received).
+    void enqueue_replay_key(Msg&& m);
     void close();
     bool alive() const { return alive_.load(); }
 
@@ -129,6 +132,10 @@ private:
     std::shared_ptr<Client> client_;
     std::function<void()> request_keyframe_;
     std::vector<uint8_t> video_config_;  // payload of the last VIDEO_CONFIG message
+    // Last keyframe (SPS/PPS + IDR) of the current encoder, replayed to a host that connects while
+    // the screen is static, when the encoder has nothing new to emit for a keyframe request.
+    std::vector<uint8_t> last_key_;
+    uint64_t last_key_pts_ = 0;
     uint32_t audio_rate_ = 0;
     uint8_t audio_channels_ = 0;
     std::atomic<uint8_t> audio_status_{AUDIO_UNKNOWN};

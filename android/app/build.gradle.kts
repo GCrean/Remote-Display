@@ -14,8 +14,8 @@ android {
         minSdk = 26 // dispatchGesture continueStroke
         targetSdk = 35
         // Keep in sync with COMPANION_VERSION_CODE in crates/protocol/src/lib.rs
-        versionCode = 10
-        versionName = "0.3.0"
+        versionCode = 11
+        versionName = "0.4.0"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_static") } }
     }

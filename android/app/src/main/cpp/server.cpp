@@ -66,6 +66,16 @@ void Client::close() {
     cv_.notify_all();
 }
 
+void Client::enqueue_replay_key(Msg&& m) {
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        if (!alive_) return;
+        queue_.push_back(std::move(m));
+        wait_key_ = true;
+    }
+    cv_.notify_one();
+}
+
 void Client::enqueue(Msg&& m) {
     const bool video = m.type == T_VIDEO_FRAME;
     const bool key = (m.flags & kFlagKeyframe) != 0;
@@ -232,41 +242,43 @@ void Server::accept_loop() {
         }
         auto client = std::make_shared<Client>(fd, sink_, kf);
         std::shared_ptr<Client> old;
-        std::vector<uint8_t> cfg;
-        uint32_t rate;
-        uint8_t ch;
         {
+            // Queue everything the host needs *before* the client becomes visible to the encoder
+            // thread, so live frames can never overtake the replayed keyframe.
             std::lock_guard<std::mutex> l(mu_);
+            Msg hello;
+            hello.type = T_HELLO;
+            put_u16(hello.payload, kProtocolVersion);
+            put_u32(hello.payload, version_code_);
+            put_u32(hello.payload, sdk_);
+            hello.payload.insert(hello.payload.end(), model_.begin(), model_.end());
+            client->enqueue(std::move(hello));
+            if (!video_config_.empty()) {
+                Msg m;
+                m.type = T_VIDEO_CONFIG;
+                m.payload = video_config_;
+                client->enqueue(std::move(m));
+            }
+            if (audio_rate_ && audio_status_ == AUDIO_STREAMING) {
+                Msg m;
+                m.type = T_AUDIO_CONFIG;
+                put_u32(m.payload, audio_rate_);
+                m.payload.push_back(audio_channels_);
+                client->enqueue(std::move(m));
+            }
+            if (!last_key_.empty()) {
+                Msg m;
+                m.type = T_VIDEO_FRAME;
+                m.flags = kFlagKeyframe;
+                m.pts = last_key_pts_;
+                m.payload = last_key_;
+                client->enqueue_replay_key(std::move(m));
+            }
             old = std::move(client_);
             client_ = client;
-            cfg = video_config_;
-            rate = audio_rate_;
-            ch = audio_channels_;
         }
         if (old) old->close();
         client->start();
-
-        // Hello, then whatever the host needs to start decoding immediately.
-        Msg hello;
-        hello.type = T_HELLO;
-        put_u16(hello.payload, kProtocolVersion);
-        put_u32(hello.payload, version_code_);
-        put_u32(hello.payload, sdk_);
-        hello.payload.insert(hello.payload.end(), model_.begin(), model_.end());
-        client->enqueue(std::move(hello));
-        if (!cfg.empty()) {
-            Msg m;
-            m.type = T_VIDEO_CONFIG;
-            m.payload = std::move(cfg);
-            client->enqueue(std::move(m));
-        }
-        if (rate && audio_status_ == AUDIO_STREAMING) {
-            Msg m;
-            m.type = T_AUDIO_CONFIG;
-            put_u32(m.payload, rate);
-            m.payload.push_back(ch);
-            client->enqueue(std::move(m));
-        }
         send_status(*client);
         if (kf) kf();
     }
@@ -300,6 +312,7 @@ void Server::send_video_config(uint32_t w, uint32_t h, uint8_t rotation, const u
     {
         std::lock_guard<std::mutex> l(mu_);
         video_config_ = payload;
+        last_key_.clear();  // belongs to the previous encoder
     }
     if (auto c = current()) {
         Msg m;
@@ -310,8 +323,6 @@ void Server::send_video_config(uint32_t w, uint32_t h, uint8_t rotation, const u
 }
 
 void Server::send_video_frame(const uint8_t* cfg, size_t cfg_n, const uint8_t* data, size_t n, bool key, uint64_t pts_us) {
-    auto c = current();
-    if (!c) return;
     Msg m;
     m.type = T_VIDEO_FRAME;
     m.flags = key ? kFlagKeyframe : 0;
@@ -319,7 +330,16 @@ void Server::send_video_frame(const uint8_t* cfg, size_t cfg_n, const uint8_t* d
     m.payload.reserve(cfg_n + n);  // single allocation; the only copy of the encoded frame
     if (cfg_n) m.payload.insert(m.payload.end(), cfg, cfg + cfg_n);
     m.payload.insert(m.payload.end(), data, data + n);
-    c->enqueue(std::move(m));
+    std::shared_ptr<Client> c;
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        if (key) {
+            last_key_ = m.payload;
+            last_key_pts_ = pts_us;
+        }
+        c = client_;
+    }
+    if (c) c->enqueue(std::move(m));
 }
 
 void Server::set_audio(uint32_t rate, uint8_t channels, uint8_t status) {
